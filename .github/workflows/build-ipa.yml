@@ -1,0 +1,101 @@
+name: Build IPA
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: macos-14
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Generate app icon
+        run: |
+          python3 - << 'PY'
+          import struct, zlib
+
+          W = H = 1024
+          def pixel(x, y):
+              t = y / H
+              bg = (int(10 + 20 * t), int(60 + 40 * t), int(150 + 60 * t))
+              px0, py0, px1, py1, r = 152, 262, 872, 762, 70
+              inside = px0 <= x <= px1 and py0 <= y <= py1
+              if inside:
+                  cx = min(max(x, px0 + r), px1 - r)
+                  cy = min(max(y, py0 + r), py1 - r)
+                  if (x - cx) ** 2 + (y - cy) ** 2 <= r * r or (px0 + r <= x <= px1 - r) or (py0 + r <= y <= py1 - r):
+                      dx, dy = x - 512, y - 470
+                      if dx * dx + dy * dy <= 150 ** 2:
+                          if dx * dx + dy * dy <= 62 ** 2:
+                              return (255, 255, 255)
+                          return (20, 90, 200)
+                      if 640 <= y <= 720 and abs(x - 512) <= (720 - y) * 0.9:
+                          return (20, 90, 200)
+                      return (255, 255, 255)
+              return bg
+
+          raw = bytearray()
+          for y in range(H):
+              raw.append(0)
+              for x in range(W):
+                  raw.extend(pixel(x, y))
+
+          def chunk(tag, data):
+              c = struct.pack(">I", len(data)) + tag + data
+              c += struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+              return c
+
+          png = b"\x89PNG\r\n\x1a\n"
+          png += chunk(b"IHDR", struct.pack(">IIBBBBB", W, H, 8, 2, 0, 0, 0))
+          png += chunk(b"IDAT", zlib.compress(bytes(raw), 6))
+          png += chunk(b"IEND", b"")
+          with open("QatarAddress/Assets.xcassets/AppIcon.appiconset/icon-1024.png", "wb") as f:
+              f.write(png)
+          print("icon written", len(png))
+          PY
+
+      - name: Build unsigned app
+        run: |
+          xcodebuild \
+            -project QatarAddress.xcodeproj \
+            -scheme QatarAddress \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build
+
+      - name: Package IPA
+        run: |
+          APP_PATH=$(find build/Build/Products -name "QatarAddress.app" -maxdepth 3 | head -1)
+          echo "App: $APP_PATH"
+          test -n "$APP_PATH"
+          mkdir -p Payload
+          cp -R "$APP_PATH" Payload/
+          zip -r qatar-address.ipa Payload
+          ls -lh qatar-address.ipa
+          unzip -l qatar-address.ipa | head -30
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: qatar-address-ipa
+          path: qatar-address.ipa
+          if-no-files-found: error
+
+      - name: Publish IPA release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="ipa-${{ github.run_number }}"
+          gh release create "$TAG" qatar-address.ipa \
+            --title "عنوان قطر IPA $TAG" \
+            --notes "Unsigned IPA for sideloading with AltStore/Sideloadly."
