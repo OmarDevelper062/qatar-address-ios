@@ -4,6 +4,9 @@ import UIKit
 import CoreLocation
 import CoreImage
 import CoreImage.CIFilterBuiltins
+import Vision
+import Speech
+import AVFoundation
 
 // MARK: - Models
 
@@ -349,6 +352,11 @@ struct ContentView: View {
     @State private var favoriteName = ""
     @State private var shareItems: [Any]?
     @State private var showShare = false
+    @StateObject private var speech = SpeechManager()
+    @State private var pickerSource: UIImagePickerController.SourceType = .camera
+    @State private var showPicker = false
+    @State private var parsedAddress: ParsedAddress?
+    @State private var isScanning = false
     @FocusState private var focused: Bool
 
     private let plateBlue = Color(red: 0.04, green: 0.32, blue: 0.78)
@@ -360,6 +368,7 @@ struct ContentView: View {
                     header
                     searchCard
                     pasteCard
+                    smartCard
                     resultSection
                     if !vm.favorites.isEmpty { favoritesCard }
                     if !vm.recent.isEmpty { recentCard }
@@ -396,6 +405,21 @@ struct ContentView: View {
             }
             .sheet(isPresented: $showShare) {
                 if let shareItems { ShareSheet(items: shareItems) }
+            }
+            .sheet(isPresented: $showPicker) {
+                ImagePicker(sourceType: pickerSource) { image in
+                    if let image { scanPlate(image) }
+                }
+            }
+            .sheet(item: $parsedAddress) { parsed in
+                ConfirmAddressView(parsed: parsed) { zone, street, building in
+                    vm.zoneText = zone
+                    vm.streetText = street
+                    vm.buildingText = building
+                    parsedAddress = nil
+                    Task { await vm.search() }
+                }
+                .environment(\.layoutDirection, .rightToLeft)
             }
             .onChange(of: vm.state) { newState in
                 if case .found(let r) = newState {
@@ -512,6 +536,87 @@ struct ContentView: View {
         }
         .padding()
         .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16))
+    }
+
+
+    // MARK: Smart input (camera scan + voice)
+    private var smartCard: some View {
+        VStack(spacing: 12) {
+            HStack(spacing: 10) {
+                Menu {
+                    Button {
+                        pickerSource = .camera
+                        showPicker = true
+                    } label: { Label("تصوير اللوحة", systemImage: "camera.fill") }
+                    Button {
+                        pickerSource = .photoLibrary
+                        showPicker = true
+                    } label: { Label("اختيار صورة", systemImage: "photo.on.rectangle") }
+                } label: {
+                    Label(isScanning ? "جاري القراءة…" : "امسح اللوحة الزرقاء",
+                          systemImage: "camera.viewfinder")
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(plateBlue)
+                .disabled(isScanning)
+
+                Button {
+                    toggleVoice()
+                } label: {
+                    Label(speech.isListening ? "إيقاف" : "إدخال صوتي",
+                          systemImage: speech.isListening ? "stop.circle.fill" : "mic.fill")
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(speech.isListening ? .red : plateBlue)
+            }
+            if speech.isListening || !speech.transcript.isEmpty {
+                HStack(spacing: 8) {
+                    if speech.isListening {
+                        Image(systemName: "waveform").foregroundColor(.red)
+                    }
+                    Text(speech.transcript.isEmpty ? "عم بسمعك… قول: منطقة 55 شارع 950 مبنى 234" : speech.transcript)
+                        .font(.subheadline)
+                    Spacer()
+                }
+            }
+            Text("صوّر اللوحة الزرقاء أو قول العنوان بصوتك، وبنقرأ الأرقام عنك")
+                .font(.caption).foregroundColor(.secondary)
+        }
+        .padding()
+        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16))
+    }
+
+    private func scanPlate(_ image: UIImage) {
+        isScanning = true
+        PlateOCR.recognize(image) { text in
+            isScanning = false
+            let parsed = AddressTextParser.parse(text, source: "من الصورة")
+            if parsed.zone.isEmpty && parsed.street.isEmpty && parsed.building.isEmpty {
+                vm.showToast("ما قدرت أقرأ أرقام من الصورة، جرّب صورة أوضح")
+            } else {
+                parsedAddress = parsed
+            }
+        }
+    }
+
+    private func toggleVoice() {
+        if speech.isListening {
+            speech.stop()
+            let text = speech.transcript
+            guard !text.isEmpty else { return }
+            let parsed = AddressTextParser.parse(text, source: "من الصوت")
+            if parsed.zone.isEmpty && parsed.street.isEmpty && parsed.building.isEmpty {
+                vm.showToast("ما فهمت العنوان، جرّب تقوله مرة ثانية")
+            } else {
+                parsedAddress = parsed
+            }
+        } else {
+            speech.start { message in
+                vm.showToast(message)
+            }
+        }
     }
 
     // MARK: Result
@@ -701,7 +806,7 @@ struct ContentView: View {
     }
 
     private var footer: some View {
-        Text("البيانات من نظام العناوين الرسمي في قطر (QARS) • نسخة 2.0")
+        Text("البيانات من نظام العناوين الرسمي في قطر (QARS) • نسخة 2.1")
             .font(.caption).foregroundColor(.secondary)
             .multilineTextAlignment(.center)
     }
@@ -713,5 +818,387 @@ struct ContentView: View {
     private func copy(_ text: String) {
         UIPasteboard.general.string = text
         vm.showToast("اننسخ ✓")
+    }
+}
+
+
+// MARK: - Smart input support (OCR + speech + parsing)
+
+struct ParsedAddress: Identifiable {
+    let id = UUID()
+    var zone: String
+    var street: String
+    var building: String
+    var rawText: String
+    var source: String
+}
+
+struct ConfirmAddressView: View {
+    let parsed: ParsedAddress
+    var onConfirm: (String, String, String) -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var zone: String
+    @State private var street: String
+    @State private var building: String
+
+    init(parsed: ParsedAddress, onConfirm: @escaping (String, String, String) -> Void) {
+        self.parsed = parsed
+        self.onConfirm = onConfirm
+        _zone = State(initialValue: parsed.zone)
+        _street = State(initialValue: parsed.street)
+        _building = State(initialValue: parsed.building)
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("العنوان \(parsed.source)") {
+                    field("المنطقة", text: $zone)
+                    field("الشارع", text: $street)
+                    field("المبنى", text: $building)
+                }
+                if !parsed.rawText.isEmpty {
+                    Section("النص المقروء") {
+                        Text(parsed.rawText).font(.footnote).foregroundColor(.secondary)
+                    }
+                }
+                Section {
+                    Button {
+                        onConfirm(zone, street, building)
+                    } label: {
+                        Label("ابحث عن هالعنوان", systemImage: "magnifyingglass")
+                            .font(.headline)
+                    }
+                    .disabled(zone.isEmpty || street.isEmpty || building.isEmpty)
+                }
+            }
+            .navigationTitle("تأكيد العنوان")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("إلغاء") { dismiss() }
+                }
+            }
+        }
+        .presentationDetents([.medium, .large])
+    }
+
+    private func field(_ title: String, text: Binding<String>) -> some View {
+        HStack {
+            Text(title)
+            Spacer()
+            TextField("0", text: text)
+                .keyboardType(.numberPad)
+                .multilineTextAlignment(.leading)
+                .font(.headline.monospacedDigit())
+                .frame(width: 120)
+        }
+    }
+}
+
+struct ImagePicker: UIViewControllerRepresentable {
+    var sourceType: UIImagePickerController.SourceType
+    var onPick: (UIImage?) -> Void
+    @Environment(\.dismiss) private var dismiss
+
+    func makeUIViewController(context: Context) -> UIImagePickerController {
+        let picker = UIImagePickerController()
+        picker.sourceType = UIImagePickerController.isSourceTypeAvailable(sourceType) ? sourceType : .photoLibrary
+        picker.delegate = context.coordinator
+        return picker
+    }
+
+    func updateUIViewController(_ vc: UIImagePickerController, context: Context) {}
+    func makeCoordinator() -> Coordinator { Coordinator(self) }
+
+    final class Coordinator: NSObject, UIImagePickerControllerDelegate, UINavigationControllerDelegate {
+        let parent: ImagePicker
+        init(_ parent: ImagePicker) { self.parent = parent }
+        func imagePickerController(_ picker: UIImagePickerController,
+                                   didFinishPickingMediaWithInfo info: [UIImagePickerController.InfoKey: Any]) {
+            parent.onPick(info[.originalImage] as? UIImage)
+            parent.dismiss()
+        }
+        func imagePickerControllerDidCancel(_ picker: UIImagePickerController) {
+            parent.dismiss()
+        }
+    }
+}
+
+enum PlateOCR {
+    static func recognize(_ image: UIImage, completion: @escaping (String) -> Void) {
+        guard let cgImage = image.cgImage else {
+            DispatchQueue.main.async { completion("") }
+            return
+        }
+        let orientation = CGImagePropertyOrientation(image.imageOrientation)
+        let request = VNRecognizeTextRequest { req, _ in
+            let observations = (req.results as? [VNRecognizedTextObservation]) ?? []
+            let text = observations
+                .compactMap { $0.topCandidates(1).first?.string }
+                .joined(separator: "\n")
+            DispatchQueue.main.async { completion(text) }
+        }
+        request.recognitionLevel = .accurate
+        request.recognitionLanguages = ["ar-SA", "en-US"]
+        request.usesLanguageCorrection = false
+        let handler = VNImageRequestHandler(cgImage: cgImage, orientation: orientation, options: [:])
+        DispatchQueue.global(qos: .userInitiated).async {
+            try? handler.perform([request])
+        }
+    }
+}
+
+extension CGImagePropertyOrientation {
+    init(_ orientation: UIImage.Orientation) {
+        switch orientation {
+        case .up: self = .up
+        case .down: self = .down
+        case .left: self = .left
+        case .right: self = .right
+        case .upMirrored: self = .upMirrored
+        case .downMirrored: self = .downMirrored
+        case .leftMirrored: self = .leftMirrored
+        case .rightMirrored: self = .rightMirrored
+        @unknown default: self = .up
+        }
+    }
+}
+
+@MainActor
+final class SpeechManager: ObservableObject {
+    @Published var transcript = ""
+    @Published var isListening = false
+
+    private let audioEngine = AVAudioEngine()
+    private var request: SFSpeechAudioBufferRecognitionRequest?
+    private var task: SFSpeechRecognitionTask?
+    private let recognizer: SFSpeechRecognizer? =
+        SFSpeechRecognizer(locale: Locale(identifier: "ar-QA")) ??
+        SFSpeechRecognizer(locale: Locale(identifier: "ar-SA")) ??
+        SFSpeechRecognizer(locale: Locale(identifier: "ar"))
+
+    func start(onError: @escaping (String) -> Void) {
+        SFSpeechRecognizer.requestAuthorization { [weak self] status in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                switch status {
+                case .authorized:
+                    self.begin(onError: onError)
+                case .denied, .restricted:
+                    onError("فعّل إذن التعرف على الصوت من الإعدادات")
+                default:
+                    onError("ما قدرنا نشغّل الإدخال الصوتي")
+                }
+            }
+        }
+    }
+
+    private func begin(onError: @escaping (String) -> Void) {
+        guard let recognizer, recognizer.isAvailable else {
+            onError("التعرف على الصوت غير متاح حاليًا")
+            return
+        }
+        AVAudioSession.sharedInstance().requestRecordPermission { [weak self] granted in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                guard granted else {
+                    onError("فعّل إذن الميكروفون من الإعدادات")
+                    return
+                }
+                do {
+                    try self.startEngine(recognizer: recognizer)
+                } catch {
+                    onError("ما قدرنا نشغّل الميكروفون")
+                }
+            }
+        }
+    }
+
+    private func startEngine(recognizer: SFSpeechRecognizer) throws {
+        stopEngine()
+        let session = AVAudioSession.sharedInstance()
+        try session.setCategory(.record, mode: .measurement, options: .duckOthers)
+        try session.setActive(true, options: .notifyOthersOnDeactivation)
+
+        let request = SFSpeechAudioBufferRecognitionRequest()
+        request.shouldReportPartialResults = true
+        self.request = request
+        transcript = ""
+
+        let input = audioEngine.inputNode
+        let format = input.outputFormat(forBus: 0)
+        input.installTap(onBus: 0, bufferSize: 1024, format: format) { buffer, _ in
+            request.append(buffer)
+        }
+        audioEngine.prepare()
+        try audioEngine.start()
+        isListening = true
+
+        task = recognizer.recognitionTask(with: request) { [weak self] result, error in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                if let result {
+                    self.transcript = result.bestTranscription.formattedString
+                }
+                if error != nil || (result?.isFinal ?? false) {
+                    self.stopEngine()
+                }
+            }
+        }
+    }
+
+    func stop() {
+        stopEngine()
+    }
+
+    private func stopEngine() {
+        if audioEngine.isRunning {
+            audioEngine.stop()
+            audioEngine.inputNode.removeTap(onBus: 0)
+        }
+        request?.endAudio()
+        task?.cancel()
+        request = nil
+        task = nil
+        isListening = false
+        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+    }
+}
+
+enum AddressTextParser {
+    static func parse(_ raw: String, source: String) -> ParsedAddress {
+        let normalized = normalizeDigits(raw)
+        // QARS 10-digit shortcut
+        let groups = numberGroups(normalized)
+        if groups.count == 1, groups[0].count == 10 {
+            let g = groups[0]
+            return ParsedAddress(zone: String(Int(g.prefix(2)) ?? 0),
+                                 street: String(Int(g.dropFirst(2).prefix(4)) ?? 0),
+                                 building: String(Int(g.suffix(4)) ?? 0),
+                                 rawText: raw, source: source)
+        }
+
+        var zone = labeledValue(in: normalized, labels: ["zone", "المنطقة", "منطقة", "منطقه"])
+        var street = labeledValue(in: normalized, labels: ["street", "الشارع", "شارع"])
+        var building = labeledValue(in: normalized, labels: ["building", "المبنى", "المبني", "مبنى", "مبني", "بناية", "عمارة"])
+
+        // Spoken Arabic number words per labeled segment
+        if zone == nil { zone = spokenValue(in: normalized, keywords: ["المنطقة", "منطقة", "منطقه", "zone"]) }
+        if street == nil { street = spokenValue(in: normalized, keywords: ["الشارع", "شارع", "street"]) }
+        if building == nil { building = spokenValue(in: normalized, keywords: ["المبنى", "المبني", "مبنى", "مبني", "بناية", "عمارة", "building"]) }
+
+        // Fill gaps from remaining plain number groups, in order
+        var used = Set([zone, street, building].compactMap { $0 })
+        var remaining = groups.filter { !used.contains($0) }
+        func fill(_ value: String?) -> String {
+            if let value { return value }
+            if !remaining.isEmpty { return remaining.removeFirst() }
+            return ""
+        }
+        // Only use positional fallback when nothing was labeled, or to complete a partial parse
+        let z = fill(zone), s = fill(street), b = fill(building)
+        _ = used
+        return ParsedAddress(zone: z, street: s, building: b, rawText: raw, source: source)
+    }
+
+    static func normalizeDigits(_ text: String) -> String {
+        String(text.map { ch -> Character in
+            if ch.isNumber, let v = ch.wholeNumberValue { return Character(String(v)) }
+            return ch
+        })
+    }
+
+    static func numberGroups(_ text: String) -> [String] {
+        text.split(whereSeparator: { !$0.isNumber }).map(String.init)
+    }
+
+    private static func labeledValue(in text: String, labels: [String]) -> String? {
+        let lower = text.lowercased()
+        for label in labels {
+            guard let range = lower.range(of: label) else { continue }
+            let after = String(lower[range.upperBound...])
+            // First number group shortly after the label
+            let window = String(after.prefix(30))
+            if let first = numberGroups(window).first {
+                return first
+            }
+        }
+        return nil
+    }
+
+    // MARK: Spoken Arabic numbers
+    private static let wordValues: [String: Int] = [
+        "صفر": 0, "واحد": 1, "احد": 1, "أحد": 1, "اثنين": 2, "اتنين": 2, "اثنان": 2, "تنين": 2,
+        "ثلاثه": 3, "ثلاثة": 3, "تلاته": 3, "تلاتة": 3, "اربعه": 4, "أربعة": 4, "خمسه": 5, "خمسة": 5,
+        "سته": 6, "ستة": 6, "سبعه": 7, "سبعة": 7, "ثمانيه": 8, "ثمانية": 8, "تمانيه": 8, "تمانية": 8,
+        "تسعه": 9, "تسعة": 9, "عشره": 10, "عشرة": 10,
+        "عشرين": 20, "ثلاثين": 30, "تلاتين": 30, "اربعين": 40, "أربعين": 40, "خمسين": 50,
+        "ستين": 60, "سبعين": 70, "ثمانين": 80, "تمانين": 80, "تسعين": 90,
+        "ميه": 100, "مئة": 100, "مائه": 100, "مائة": 100, "ميتين": 200, "مائتين": 200,
+        "ثلاثميه": 300, "تلاتميه": 300, "ثلاثمئة": 300, "اربعميه": 400, "أربعمئة": 400,
+        "خمسميه": 500, "خمسمئة": 500, "ستميه": 600, "ستمئة": 600, "سبعميه": 700, "سبعمئة": 700,
+        "ثمانميه": 800, "تمانميه": 800, "ثمانمئة": 800, "تسعميه": 900, "تسعمئة": 900,
+        "الف": 1000, "ألف": 1000, "الفين": 2000, "ألفين": 2000
+    ]
+
+    private static func spokenValue(in text: String, keywords: [String]) -> String? {
+        let tokens = tokenize(text)
+        let allKeywords = ["المنطقة", "منطقة", "منطقه", "الشارع", "شارع", "المبنى", "المبني", "مبنى", "مبني", "بناية", "عمارة", "zone", "street", "building"]
+        guard let start = tokens.firstIndex(where: { keywords.contains($0) }) else { return nil }
+        var segment: [String] = []
+        for token in tokens[(start + 1)...] {
+            if allKeywords.contains(token) { break }
+            segment.append(token)
+        }
+        guard let value = numberFromWords(segment), value > 0 else { return nil }
+        return String(value)
+    }
+
+    private static func tokenize(_ text: String) -> [String] {
+        let cleaned = text.lowercased().map { ch -> Character in
+            ch.isLetter || ch.isNumber ? ch : " "
+        }
+        return String(cleaned).split(separator: " ").map(String.init)
+    }
+
+    private static func numberFromWords(_ tokens: [String]) -> Int? {
+        var values: [Int] = []
+        var digitString = ""
+        var sawWord = false
+        for rawToken in tokens {
+            var token = rawToken
+            if wordValues[token] == nil, token.hasPrefix("و"), token.count > 1 {
+                let stripped = String(token.dropFirst())
+                if wordValues[stripped] != nil { token = stripped }
+            }
+            if let v = wordValues[token] {
+                sawWord = true
+                values.append(v)
+            } else if token.allSatisfy({ $0.isNumber }), let v = Int(token) {
+                if token.count == 1 {
+                    digitString += token
+                } else {
+                    values.append(v)
+                }
+            } else if token == "الاف" || token == "آلاف" || token == "الآف" {
+                sawWord = true
+                let last = values.popLast() ?? 1
+                values.append(last * 1000)
+            }
+            // ignore filler words
+        }
+        if !digitString.isEmpty, values.isEmpty {
+            return Int(digitString)
+        }
+        if !digitString.isEmpty, let extra = Int(digitString) {
+            values.append(extra)
+        }
+        guard sawWord || !values.isEmpty else { return nil }
+        // Sequence of single units like "خمسة خمسة" means 55
+        if values.count > 1, values.allSatisfy({ $0 < 10 }) {
+            return Int(values.map(String.init).joined())
+        }
+        return values.reduce(0, +)
     }
 }
